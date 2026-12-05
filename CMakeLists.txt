@@ -49,6 +49,7 @@ add_executable(YoYoLoader
   loader/profiler.c
   loader/audio_player.c
   loader/trophies.c
+  loader/extra_dynlib.c
 )
 
 target_link_libraries(YoYoLoader

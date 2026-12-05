@@ -50,6 +50,7 @@
 #include "config.h"
 #include "dialog.h"
 #include "so_util.h"
+#include "extra_dynlib.h"
 #include "sha1.h"
 #include "unzip.h"
 
@@ -218,6 +219,10 @@ int debugPrintf(char *text, ...) {
 
 	SceUID fd = sceIoOpen("ux0:data/gms/shared/yyl.log", SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND, 0777);
 	if (fd >= 0) {
+		// Millisecond timestamp so gaps in the log show where time is spent
+		char ts[24];
+		int tl = snprintf(ts, sizeof(ts), "[%8u] ", (unsigned)(sceKernelGetProcessTimeWide() / 1000));
+		sceIoWrite(fd, ts, tl);
 		sceIoWrite(fd, string, strlen(string));
 		sceIoClose(fd);
 	}
@@ -456,7 +461,20 @@ int pthread_cond_timedwait_soloader(pthread_cond_t **cond,
 {
 	init_static_cond(cond);
 	init_static_mutex(mutex);
-	return pthread_cond_timedwait(*cond, *mutex, abstime);
+	// The game computes abstime with clock_gettime(CLOCK_REALTIME), but pthread-embedded measures the
+	// deadline with ftime()/gettimeofday(). Re-base the deadline onto gettimeofday so both clocks agree.
+	struct timespec now_rt, rebased;
+	struct timeval now_tv;
+	clock_gettime(CLOCK_REALTIME, &now_rt);
+	gettimeofday(&now_tv, NULL);
+	int64_t delta_ns = (int64_t)(abstime->tv_sec - now_rt.tv_sec) * 1000000000LL + (abstime->tv_nsec - now_rt.tv_nsec);
+	if (delta_ns < 0) delta_ns = 0;
+	int64_t target_ns = (int64_t)now_tv.tv_sec * 1000000000LL + (int64_t)now_tv.tv_usec * 1000LL + delta_ns;
+	rebased.tv_sec = target_ns / 1000000000LL;
+	rebased.tv_nsec = target_ns % 1000000000LL;
+	int ret = pthread_cond_timedwait(*cond, *mutex, &rebased);
+	// newlib ETIMEDOUT is 116, bionic's is 110; libc++ treats anything but 110 as a fatal error
+	return ret == ETIMEDOUT ? 110 : ret;
 }
 
 int pthread_create_soloader(pthread_t **thread,
@@ -544,11 +562,15 @@ int pthread_join_soloader(const pthread_t *thread, void **value_ptr)
 
 int pthread_cond_wait_soloader(pthread_cond_t **cond, pthread_mutex_t **mutex)
 {
+	// libc++ std::condition_variable is zero-initialised and never calls pthread_cond_init
+	init_static_cond(cond);
+	init_static_mutex(mutex);
 	return pthread_cond_wait(*cond, *mutex);
 }
 
 int pthread_cond_broadcast_soloader(pthread_cond_t **cond)
 {
+	init_static_cond(cond);
 	return pthread_cond_broadcast(*cond);
 }
 
@@ -835,9 +857,95 @@ uint32_t *(*ReadPNGFile) (void *a1, int a2, int *a3, int *a4, int a5);
 void (*FreePNGFile) ();
 void (*InvalidateTextureState) ();
 
+// Decoded texture page cache (tex_*.rgba), built on the first boot from the player's own APK.
+// GameMaker "2zoq" pages are bzip2 + QOI; decoding them on the Vita costs several seconds each.
+static uint32_t pretex_key(const uint8_t *blob, uint32_t size) {
+	uint32_t h = 2166136261u;
+	uint32_t n = size < 4096 ? size : 4096;
+	for (uint32_t i = 0; i < n; i++) { h ^= blob[i]; h *= 16777619u; }
+	return h ^ size;
+}
+
+static int load_predecoded_texture(uint32_t arg1, uint32_t arg2, uint32_t *flags, uint32_t *tex_id, uint32_t *texture) {
+	const uint8_t *blob = (const uint8_t *)arg1;
+	if (!blob || arg2 < 16 || *(const uint32_t *)blob != 0x716F7A32) { // "2zoq"
+		debugPrintf("Texture blob %p size %u is not 2zoq (magic 0x%08X)\n", blob, arg2, blob && arg2 >= 4 ? *(const uint32_t *)blob : 0);
+		return 0;
+	}
+	char fname[256];
+	SceUID fd = -1;
+#ifdef STANDALONE_MODE
+	sprintf(fname, "app0:assets/tex_%08X.rgba", (unsigned)pretex_key(blob, arg2));
+	fd = sceIoOpen(fname, SCE_O_RDONLY, 0);
+#endif
+	if (fd < 0) {
+		// Cache written on the first boot from the player's own APK (see save_predecoded_texture)
+		sprintf(fname, "%stex_%08X.rgba", data_path, (unsigned)pretex_key(blob, arg2));
+		fd = sceIoOpen(fname, SCE_O_RDONLY, 0);
+	}
+	if (fd < 0) {
+		debugPrintf("No pre-decoded texture %s, decoding in place\n", fname);
+		return 0;
+	}
+	uint32_t hdr[3];
+	if (sceIoRead(fd, hdr, sizeof(hdr)) != sizeof(hdr) || hdr[0] != 0x41424752) { // "RGBA"
+		sceIoClose(fd);
+		return 0;
+	}
+	int width = hdr[1], height = hdr[2];
+	uint32_t size = width * height * 4;
+	void *pixels = vglMalloc(size);
+	int got = pixels ? sceIoRead(fd, pixels, size) : -1;
+	sceIoClose(fd);
+	if (got != (int)size) {
+		if (pixels) vglFree(pixels);
+		return 0;
+	}
+	InvalidateTextureState();
+	glGenTextures(1, tex_id);
+	glBindTexture(GL_TEXTURE_2D, *tex_id);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+	vglFree(pixels);
+	*flags = *flags | 0x40;
+	texture[0] = 0x06;
+	if (flags != &texture[2]) {
+		texture[1] = width;
+		texture[2] = height;
+	} else {
+		texture[1] = ((width * *g_TextureScale - 1) | texture[1] & 0xFFFFE000) & 0xFC001FFF | ((height * *g_TextureScale - 1) << 13);
+	}
+	debugPrintf("Loaded pre-decoded texture %s (%dx%d)\n", fname, width, height);
+	return 1;
+}
+
+// First boot without pre-decoded pages: store what the game decoded so later boots skip the decode.
+static void save_predecoded_texture(uint32_t arg1, uint32_t arg2, const void *pixels, int width, int height) {
+	const uint8_t *blob = (const uint8_t *)arg1;
+	if (!blob || arg2 < 16 || width <= 0 || height <= 0)
+		return;
+	char fname[256], tmp[260];
+	sprintf(fname, "%stex_%08X.rgba", data_path, (unsigned)pretex_key(blob, arg2));
+	sprintf(tmp, "%s.tmp", fname);
+	SceUID fd = sceIoOpen(tmp, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0777);
+	if (fd < 0)
+		return;
+	uint32_t hdr[3] = { 0x41424752, (uint32_t)width, (uint32_t)height };
+	uint32_t size = width * height * 4;
+	int ok = sceIoWrite(fd, hdr, sizeof(hdr)) == sizeof(hdr) && sceIoWrite(fd, pixels, size) == (int)size;
+	sceIoClose(fd);
+	if (ok && sceIoRename(tmp, fname) >= 0)
+		debugPrintf("Cached decoded texture %s (%dx%d)\n", fname, width, height);
+	else
+		sceIoRemove(tmp);
+}
+
 void LoadTextureFromPNG_generic(uint32_t arg1, uint32_t arg2, uint32_t *flags, uint32_t *tex_id, uint32_t *texture) {
+	if (load_predecoded_texture(arg1, arg2, flags, tex_id, texture))
+		return;
 	int width, height;
 	uint32_t *data = ReadPNGFile(arg1 , arg2, &width, &height, (*flags & 2) == 0);
+	if (data && !(width == 2 && height == 1))
+		save_predecoded_texture(arg1, arg2, data, width, height);
 	if (data) {
 		InvalidateTextureState();
 		glGenTextures(1, tex_id);
@@ -945,6 +1053,76 @@ void LoadTextureFromPNG_generic(uint32_t arg1, uint32_t arg2, uint32_t *flags, u
 	} else {
 		debugPrintf("ERROR: Failed to load a PNG texture!\n");
 	}
+}
+
+// GameMaker 2022+ runtimes load QOI pages ("fioq", or bzip2-wrapped "2zoq") through
+// LoadTextureFromQOIF, not LoadTextureFromPNG. Texture layout (from this runtime's disassembly):
+// [0] state, [1] width, [2] height, [6] flags, [7] GL name, [24] blob, [25] blob size.
+uint32_t *(*ReadQOIFFile) (void *blob, int size, int *w, int *h, int flip);
+void (*FreeQOIFFile) (void *data);
+
+static void *read_pretex_file(const char *fname, int *w, int *h) {
+	SceUID fd = sceIoOpen(fname, SCE_O_RDONLY, 0);
+	if (fd < 0)
+		return NULL;
+	uint32_t hdr[3];
+	void *pixels = NULL;
+	if (sceIoRead(fd, hdr, sizeof(hdr)) == sizeof(hdr) && hdr[0] == 0x41424752) { // "RGBA"
+		uint32_t size = hdr[1] * hdr[2] * 4;
+		pixels = vglMalloc(size);
+		if (pixels && sceIoRead(fd, pixels, size) != (int)size) {
+			vglFree(pixels);
+			pixels = NULL;
+		}
+		*w = hdr[1];
+		*h = hdr[2];
+	}
+	sceIoClose(fd);
+	return pixels;
+}
+
+uint32_t LoadTextureFromQOIF_hook(uint32_t *tex, int mip) {
+	const uint8_t *blob = (const uint8_t *)tex[24];
+	uint32_t blob_size = tex[25];
+	int width = 0, height = 0, from_cache = 0;
+	void *pixels = NULL;
+	char fname[256];
+	if (blob && blob_size >= 16) {
+		uint32_t key = pretex_key(blob, blob_size);
+#ifdef STANDALONE_MODE
+		sprintf(fname, "app0:assets/tex_%08X.rgba", (unsigned)key);
+		pixels = read_pretex_file(fname, &width, &height);
+#endif
+		if (!pixels) {
+			sprintf(fname, "%stex_%08X.rgba", data_path, (unsigned)key);
+			pixels = read_pretex_file(fname, &width, &height);
+		}
+		from_cache = pixels != NULL;
+	}
+	if (!pixels) {
+		pixels = ReadQOIFFile((void *)blob, blob_size, &width, &height, ((tex[6] & 2) >> 1) ^ 1);
+		if (!pixels) {
+			debugPrintf("ERROR: Failed to load a QOI texture!\n");
+			return 0;
+		}
+		save_predecoded_texture((uint32_t)blob, blob_size, pixels, width, height);
+	}
+	tex[1] = width;
+	tex[2] = height;
+	InvalidateTextureState();
+	GLuint id;
+	glGenTextures(1, &id);
+	glBindTexture(GL_TEXTURE_2D, id);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+	tex[6] |= 0x40;
+	if (from_cache)
+		vglFree(pixels);
+	else
+		FreeQOIFFile(pixels);
+	tex[0] = 6;
+	tex[7] = id;
+	debugPrintf("QOI texture %dx%d (%s, mip %d)\n", width, height, from_cache ? "cached" : "decoded", mip);
+	return id;
 }
 
 void LoadTextureFromPNG_1(uint32_t *texture, int has_mips) {
@@ -1066,6 +1244,15 @@ void patch_runner(void) {
 			fatal_error("Error: Unrecognized LoadTextureFromPNG signature: 0x%08X.", *LoadTextureFromPNG);
 			break;
 		}
+	}
+
+	uint32_t *LoadTextureFromQOIF = (uint32_t *)so_symbol(&yoyoloader_mod, "_Z19LoadTextureFromQOIFP7Texture10eMipEnable");
+	ReadQOIFFile = (void *)so_symbol(&yoyoloader_mod, "_Z12ReadQOIFFilePviPiS0_b");
+	FreeQOIFFile = (void *)so_symbol(&yoyoloader_mod, "_Z12FreeQOIFFilePh");
+	// Only the layout checked above (push {r4-r9,fp,lr}; ldrd r8,[r4,#96]) is handled
+	if (LoadTextureFromQOIF && ReadQOIFFile && FreeQOIFFile && LoadTextureFromQOIF[0] == 0xE92D4BF0 && LoadTextureFromQOIF[14] == 0xE1C486D0) {
+		debugPrintf("Patching LoadTextureFromQOIF (texture cache enabled)\n");
+		hook_addr(LoadTextureFromQOIF, (uintptr_t)&LoadTextureFromQOIF_hook);
 	}
 
 	hook_addr(so_symbol(&yoyoloader_mod, "_ZN9DbgServer4InitEv"), (uintptr_t)&ret0);
@@ -1190,12 +1377,112 @@ typedef struct {
 	int offs;
 } AAssetHandle;
 
+// Index of the APK's zip directory: name -> position, built once per unzFile handle
+#define APK_INDEX_BUCKETS 2048
+typedef struct apk_index_entry {
+	char *name;
+	unz_file_pos pos;
+	struct apk_index_entry *next;
+} apk_index_entry;
+static apk_index_entry *apk_index[APK_INDEX_BUCKETS];
+static unzFile apk_index_owner = NULL;
+
+static uint32_t apk_index_hash(const char *s) {
+	uint32_t h = 2166136261u;
+	while (*s) { h ^= (uint8_t)*s++; h *= 16777619u; }
+	return h % APK_INDEX_BUCKETS;
+}
+
+static void apk_index_add(const char *name, uint32_t cd_pos, uint32_t num) {
+	apk_index_entry *e = malloc(sizeof(apk_index_entry));
+	e->name = strdup(name);
+	e->pos.pos_in_zip_directory = cd_pos;
+	e->pos.num_of_file = num;
+	uint32_t h = apk_index_hash(name);
+	e->next = apk_index[h];
+	apk_index[h] = e;
+}
+
+// Reads the zip's central directory with one large read and indexes every entry.
+// (Walking it through minizip issues several small reads per entry, about 10 s on app0.)
+static void apk_index_build(unzFile apk_file) {
+	for (int i = 0; i < APK_INDEX_BUCKETS; i++) {
+		apk_index_entry *e = apk_index[i];
+		while (e) { apk_index_entry *n = e->next; free(e->name); free(e); e = n; }
+		apk_index[i] = NULL;
+	}
+	apk_index_owner = apk_file;
+	int count = 0;
+	SceUID fd = sceIoOpen(apk_path, SCE_O_RDONLY, 0);
+	if (fd >= 0) {
+		SceOff fsize = sceIoLseek(fd, 0, SCE_SEEK_END);
+		uint32_t tail = fsize < 0x10000 + 22 ? (uint32_t)fsize : 0x10000 + 22;
+		uint8_t *t = malloc(tail);
+		sceIoLseek(fd, fsize - tail, SCE_SEEK_SET);
+		sceIoRead(fd, t, tail);
+		int eocd = -1;
+		for (int i = tail - 22; i >= 0; i--) {
+			if (t[i] == 0x50 && t[i + 1] == 0x4b && t[i + 2] == 0x05 && t[i + 3] == 0x06) { eocd = i; break; }
+		}
+		if (eocd >= 0) {
+			uint32_t cd_size = *(uint32_t *)(t + eocd + 12);
+			uint32_t cd_off = *(uint32_t *)(t + eocd + 16);
+			uint8_t *cd = malloc(cd_size);
+			sceIoLseek(fd, cd_off, SCE_SEEK_SET);
+			if (sceIoRead(fd, cd, cd_size) == (int)cd_size) {
+				uint32_t p = 0;
+				char name[512];
+				while (p + 46 <= cd_size && *(uint32_t *)(cd + p) == 0x02014b50) {
+					uint16_t nlen = *(uint16_t *)(cd + p + 28);
+					uint16_t xlen = *(uint16_t *)(cd + p + 30);
+					uint16_t clen = *(uint16_t *)(cd + p + 32);
+					uint16_t n = nlen < sizeof(name) - 1 ? nlen : sizeof(name) - 1;
+					memcpy(name, cd + p + 46, n);
+					name[n] = 0;
+					apk_index_add(name, cd_off + p, count);
+					count++;
+					p += 46 + nlen + xlen + clen;
+				}
+			}
+			free(cd);
+		}
+		free(t);
+		sceIoClose(fd);
+	}
+	if (count == 0) {
+		// Fallback: walk the directory through minizip
+		char name[512];
+		unz_file_info info;
+		for (int r = unzGoToFirstFile(apk_file); r == UNZ_OK; r = unzGoToNextFile(apk_file)) {
+			if (unzGetCurrentFileInfo(apk_file, &info, name, sizeof(name), NULL, 0, NULL, 0) != UNZ_OK)
+				continue;
+			unz_file_pos pos;
+			unzGetFilePos(apk_file, &pos);
+			apk_index_add(name, pos.pos_in_zip_directory, pos.num_of_file);
+			count++;
+		}
+	}
+	debugPrintf("APK index built: %d entries\n", count);
+}
+
+// Positions the zip on the entry and returns 1, or returns 0 if it isn't in the APK
+static int apk_index_lookup(unzFile apk_file, const char *path) {
+	if (apk_index_owner != apk_file)
+		apk_index_build(apk_file);
+	for (apk_index_entry *e = apk_index[apk_index_hash(path)]; e; e = e->next) {
+		if (!strcmp(e->name, path))
+			return unzGoToFilePos(apk_file, &e->pos) == UNZ_OK;
+	}
+	return 0;
+}
+
 AAssetHandle *AAssetManager_open(unzFile apk_file, const char *fname, int mode) {
 	debugPrintf("AAssetManager_open %s\n", fname);
 	char path[256];
 	sprintf(path, "assets/%s", fname);
-	int res = unzLocateFile(apk_file, path, NULL);
-	if (res != UNZ_OK)
+	// unzLocateFile scans the whole zip directory on the memory card (seconds per miss);
+	// look the entry up in a one-time index instead.
+	if (!apk_index_lookup(apk_file, path))
 		return NULL;
 	AAssetHandle *ret = (AAssetHandle *)vglMalloc(sizeof(AAssetHandle));
 	unz_file_info file_info;
@@ -1553,8 +1840,20 @@ static so_default_dynlib net_dynlib[] = {
 	{ "socket", (uintptr_t)&socket },
 };
 
+void exit_hook(int code) {
+	debugPrintf("exit(%d) called by %p\n", code, __builtin_return_address(0));
+	exit(code);
+}
+
 void abort_hook() {
-	debugPrintf("abort called by %p %s\n", __builtin_return_address(0));
+	debugPrintf("abort called by %p (libyoyo offset 0x%x)\n", __builtin_return_address(0), (uintptr_t)__builtin_return_address(0) - yoyoloader_mod.text_base);
+	// Heuristic backtrace: log stack words that point into libyoyo's code
+	uint32_t *sp = (uint32_t *)__builtin_frame_address(0);
+	for (int i = 0; i < 512; i++) {
+		uint32_t v = sp[i];
+		if (v >= yoyoloader_mod.text_base && v < yoyoloader_mod.text_base + yoyoloader_mod.text_size)
+			debugPrintf("  stack[%d] libyoyo+0x%x\n", i, v - yoyoloader_mod.text_base);
+	}
 	sceKernelExitProcess(0);
 }
 
@@ -1766,7 +2065,7 @@ static so_default_dynlib default_dynlib[] = {
 	{ "ceil", (uintptr_t)&ceil },
 	{ "ceilf", (uintptr_t)&ceilf },
 	{ "clearerr", (uintptr_t)&clearerr },
-	{ "clock_gettime", (uintptr_t)&clock_gettime },
+	{ "clock_gettime", (uintptr_t)&clock_gettime_bionic },
 	{ "close", (uintptr_t)&close },
 	{ "compress", (uintptr_t)&compress },	
 	//{ "connect", (uintptr_t)&connect },
@@ -1783,7 +2082,7 @@ static so_default_dynlib default_dynlib[] = {
 	{ "dlopen", (uintptr_t)&dlopen_hook },
 	{ "dlsym", (uintptr_t)&dlsym_hook },
 	{ "dlerror", (uintptr_t)&ret0 },
-	{ "exit", (uintptr_t)&exit },
+	{ "exit", (uintptr_t)&exit_hook },
 	{ "exp", (uintptr_t)&exp },
 	{ "expf", (uintptr_t)&expf },
 	{ "fclose", (uintptr_t)&fclose },
@@ -2041,7 +2340,7 @@ static so_default_dynlib default_dynlib[] = {
 	{ "strdup", (uintptr_t)&strdup },
 	{ "strndup", (uintptr_t)&strndup },
 	{ "strerror", (uintptr_t)&strerror },
-	{ "strerror_r", (uintptr_t)&strerror_r },
+	{ "strerror_r", (uintptr_t)&strerror_r_xsi },
 	{ "strftime", (uintptr_t)&strftime },
 	{ "strlen", (uintptr_t)&strlen },
 	{ "strncasecmp", (uintptr_t)&sceClibStrncasecmp },
@@ -2107,6 +2406,7 @@ static so_default_dynlib default_dynlib[] = {
 	{ "wmemmove", (uintptr_t)&wmemmove },
 	{ "wmemset", (uintptr_t)&wmemset },
 	{ "write", (uintptr_t)&write },
+#include "extra_dynlib_entries.inc"
 };
 
 void *dlsym_hook( void *handle, const char *symbol) {
@@ -2591,6 +2891,7 @@ void ReleasePrimitiveArrayCritical(void *env, void *arr, void *carray, int mode)
 
 static void game_end()
 {
+	debugPrintf("game_end called\n");
 	if (voidstranger_hack) {
 		void (*Run_EndGame) () = (void *)so_symbol(&yoyoloader_mod, "_Z11Run_EndGamev");
 		Run_EndGame();
@@ -2682,7 +2983,11 @@ void *pthread_main(void *arg) {
 	// Populating required strings and creating required folders
 	char pkg_name[256];
 #ifdef STANDALONE_MODE
-	sprintf(apk_path, "app0:game.apk");
+	// Bring-your-own-APK builds ship no game data: fall back to the player's own copy on ux0.
+	if (file_exists("app0:game.apk"))
+		sprintf(apk_path, "app0:game.apk");
+	else
+		sprintf(apk_path, "%s/%s/game.apk", DATA_PATH, game_name);
 #else
 	sprintf(apk_path, "%s/%s/game.apk", DATA_PATH, game_name);
 #endif
@@ -2707,6 +3012,8 @@ void *pthread_main(void *arg) {
 	GLboolean has_cpp_so = GL_FALSE;
 	GLboolean cpp_warn = GL_FALSE;
 	unz_file_info file_info;
+	if (!file_exists(apk_path))
+		fatal_error("Error: game.apk not found.\nCopy your own armeabi-v7a APK of the game to\n%s", apk_path);
 	unzFile apk_file = unzOpen(apk_path);
 	if (!apk_file)
 		fatal_error("Error could not find %s.", apk_path);

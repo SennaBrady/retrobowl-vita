@@ -4,3 +4,4 @@ standalone/*
 *.elf
 *.velf
 *.bin
+!retrobowl/build_*.sh
